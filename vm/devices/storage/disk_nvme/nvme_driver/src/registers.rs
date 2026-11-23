@@ -153,11 +153,11 @@ impl<T: DeviceRegisterIo + Inspect> Bar0<T> {
             if u32::from(csts) == !0 {
                 return Err(WaitReadyError::DeviceGone);
             }
-            if csts.rdy() == ready {
-                return Ok(());
-            }
             if ready && csts.cfs() {
                 return Err(WaitReadyError::FatalStatus(csts));
+            }
+            if csts.rdy() == ready {
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(WaitReadyError::Timeout(csts));

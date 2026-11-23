@@ -1031,8 +1031,8 @@ struct PendingCommand {
     /// When the command was submitted to the queue. Used only for the admin queue
     #[inspect(with = "|x| x.map(|submitted_at| submitted_at.elapsed().as_millis() as u64)")]
     submitted_at: Option<Instant>,
-    /// Number of times this command has been resubmitted after a controller
-    /// reset.
+    /// Number of times this command has been resubmitted to the controller
+    /// after a controller reset.
     replay_count: u8,
 }
 
@@ -1214,11 +1214,22 @@ impl AerHandler for AdminAerHandler {
     }
 
     fn reset_outstanding(&mut self) {
-        // Keep `last_aen` (delivered but not yet consumed) and `send_aen`
-        // (the driver waiting for the next event). Clear the failure state so
-        // that AERs are re-armed after the reset.
+        // Keep `send_aen` (the driver waiting for the next event). Clear the
+        // failure state so that AERs are re-armed after the reset.
         self.await_aen_cid = None;
         self.failed_status = None;
+        // A Persistent Internal Error delivered but not yet consumed arrived
+        // before this reset completed, so the reset covers it. Drop it rather
+        // than triggering another reset. Keep any other event.
+        if self.last_aen.is_some_and(|aen| {
+            spec::AsynchronousEventType(aen.event_type())
+                == spec::AsynchronousEventType::ERROR_STATUS
+                && spec::AsynchronousEventInformationErrorStatus(aen.information())
+                    == spec::AsynchronousEventInformationErrorStatus::PERSISTENT_INTERNAL_ERROR
+        }) {
+            tracing::info!("dropping persistent internal error event covered by controller reset");
+            self.last_aen = None;
+        }
     }
 }
 
@@ -1520,8 +1531,11 @@ impl<A: AerHandler> QueueHandler<A> {
                     let key = self.replay.pop_front().unwrap();
                     // Nothing can complete a command before it is resubmitted,
                     // so the entry must still be present.
-                    let command = self.commands.commands[key].command;
-                    self.sq.write(command).unwrap();
+                    let entry = &mut self.commands.commands[key];
+                    self.sq.write(entry.command).unwrap();
+                    // Count only actual resubmissions, so that a command
+                    // still in the backlog at a second reset is not charged.
+                    entry.replay_count += 1;
                     self.stats.replayed.increment();
                 }
                 Event::DrainComplete => {
@@ -1626,7 +1640,6 @@ impl<A: AerHandler> QueueHandler<A> {
                     stats.aborted += 1;
                 }
             } else if is_replayable_io(opcode) && replay_count < max_replays {
-                self.commands.commands[key].replay_count += 1;
                 self.replay.push_back(key);
                 stats.replayed += 1;
             } else {
